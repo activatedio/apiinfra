@@ -13,7 +13,9 @@
 //   - MTLSDisabled   — never check client certs
 //   - MTLSAlways     — always on; panics if not configured at start
 //
-// ServerConfig is cs-loaded by the consumer (see pkg/config).
+// ServerConfig is cs-loaded by the consumer (see pkg/config). Options, which
+// a consumer may provide, is for what a config file can't say: the caller's
+// own tls.Config, mux and server options, timeouts, and a clean stop.
 package gateway
 
 import (
@@ -32,7 +34,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"go.uber.org/fx"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
+	"golang.org/x/net/http2/h2c" //nolint:staticcheck // see servePublic
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -151,6 +153,8 @@ type Params struct {
 	UnaryInterceptors  []grpc.UnaryServerInterceptor     `optional:"true"`
 	StreamInterceptors []grpc.StreamServerInterceptor    `optional:"true"`
 	HTTPMiddleware     []func(http.Handler) http.Handler `optional:"true"`
+	Options            *Options                          `optional:"true"`
+	Shutdowner         fx.Shutdowner
 }
 
 // RunningServer is what downstream fx invokes depend on so they
@@ -173,7 +177,11 @@ func ProvideServer(opts ...ServerOpt) fx.Option {
 }
 
 func newServer(lc fx.Lifecycle, params Params, o serverOpts) *RunningServer {
-	wantMTLS := resolveMTLS(o.mtls, params.Server)
+	options := params.Options
+	if options == nil {
+		options = &Options{}
+	}
+	wantMTLS := options.verifiesClients(o.mtls, params.Server)
 
 	var listenCfg net.ListenConfig
 	listener, err := listenCfg.Listen(context.Background(), "tcp", params.Server.Addr())
@@ -188,10 +196,10 @@ func newServer(lc fx.Lifecycle, params Params, o serverOpts) *RunningServer {
 	}
 	loopbackPort := loopback.Addr().(*net.TCPAddr).Port
 
-	grpcServer := grpc.NewServer(
+	grpcServer := grpc.NewServer(append([]grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(params.UnaryInterceptors...),
 		grpc.ChainStreamInterceptor(params.StreamInterceptors...),
-	)
+	}, options.GRPCServerOptions...)...)
 	grpc_health_v1.RegisterHealthServer(grpcServer, &healthServer{})
 	params.Registration(grpcServer)
 
@@ -201,20 +209,21 @@ func newServer(lc fx.Lifecycle, params Params, o serverOpts) *RunningServer {
 	// the context it was given is done — every REST call after boot then
 	// fails with 499 while gRPC keeps working. Cancelled on Stop.
 	gatewayCtx, cancelGateway := context.WithCancel(context.Background())
+	public := options.httpServer()
 
 	lc.Append(fx.Hook{
 		OnStart: func(_ context.Context) error {
 			// HTTPBodyMarshaler serves a google.api.HttpBody response as the
 			// bytes it carries, with its content type; every other message
 			// goes through the JSON marshaler it wraps.
-			mux := runtime.NewServeMux(
+			mux := runtime.NewServeMux(append([]runtime.ServeMuxOption{
 				runtime.WithMarshalerOption("*", &runtime.HTTPBodyMarshaler{
 					Marshaler: &runtime.JSONPb{
 						MarshalOptions:   protojson.MarshalOptions{UseProtoNames: true},
 						UnmarshalOptions: protojson.UnmarshalOptions{DiscardUnknown: true},
 					},
 				}),
-			)
+			}, options.ServeMuxOptions...)...)
 			target := fmt.Sprintf("127.0.0.1:%d", loopbackPort)
 			dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 			if err := params.Gateway(gatewayCtx, mux, target, dialOpts); err != nil {
@@ -224,26 +233,21 @@ func newServer(lc fx.Lifecycle, params Params, o serverOpts) *RunningServer {
 
 			attachAuxRoutes(mux, params.Config)
 
-			dispatch := composeMiddleware(grpcDispatch(grpcServer, mux), params.HTTPMiddleware)
+			public.Handler = composeMiddleware(
+				grpcDispatch(grpcServer, composeMiddleware(mux, options.JSONMiddleware)), params.HTTPMiddleware)
 
 			go func() {
 				log.Info().Str("addr", loopback.Addr().String()).Msg("starting internal gRPC loopback")
-				if err := grpcServer.Serve(loopback); err != nil {
-					log.Error().Err(err).Msg("internal gRPC loopback exited")
-				}
+				options.ended("internal gRPC loopback", grpcServer.Serve(loopback), params.Shutdowner)
 			}()
 			go func() {
-				log.Info().Str("addr", listener.Addr().String()).Bool("tls", params.Server.TLS).Bool("mtls", wantMTLS).Msg("starting public HTTP/gRPC listener")
-				if err := servePublic(listener, dispatch, params.Server, wantMTLS); err != nil {
-					log.Error().Err(err).Msg("public listener exited")
-				}
+				log.Info().Str("addr", listener.Addr().String()).Bool("tls", params.Server.TLS || options.TLSConfig != nil).Bool("mtls", wantMTLS).Msg("starting public HTTP/gRPC listener")
+				options.ended("public listener", servePublic(listener, public, params.Server, options, wantMTLS), params.Shutdowner)
 			}()
 			return nil
 		},
-		OnStop: func(_ context.Context) error {
-			cancelGateway()
-			grpcServer.GracefulStop()
-			return nil
+		OnStop: func(ctx context.Context) error {
+			return options.stop(ctx, public, grpcServer, cancelGateway)
 		},
 	})
 
@@ -253,24 +257,27 @@ func newServer(lc fx.Lifecycle, params Params, o serverOpts) *RunningServer {
 // servePublic runs the public listener with optional TLS / mTLS.
 // When TLS is off the listener uses h2c so HTTP/2 gRPC works
 // without TLS.
-func servePublic(listener net.Listener, dispatch http.Handler, cfg *ServerConfig, mtls bool) error {
-	if !cfg.TLS {
-		srv := &http.Server{
-			Handler:           h2c.NewHandler(dispatch, &http2.Server{}),
-			ReadHeaderTimeout: readHeaderTimeout,
+func servePublic(listener net.Listener, srv *http.Server, cfg *ServerConfig, options *Options, mtls bool) error {
+	switch {
+	case options.TLSConfig != nil:
+		srv.TLSConfig = options.TLSConfig.Clone()
+		return srv.ServeTLS(listener, "", "")
+	case cfg.TLS:
+		tlsCfg, err := buildServerTLS(cfg, mtls)
+		if err != nil {
+			return fmt.Errorf("gateway: build tls: %w", err)
 		}
-		return srv.Serve(listener)
+		srv.TLSConfig = tlsCfg
+		return srv.ServeTLS(listener, "", "")
+	case options.StopTimeout != 0:
+		// The server's own HTTP/2, so that Shutdown waits for its calls.
+		srv.Protocols = &http.Protocols{}
+		srv.Protocols.SetHTTP1(true)
+		srv.Protocols.SetUnencryptedHTTP2(true)
+	default:
+		srv.Handler = h2c.NewHandler(srv.Handler, &http2.Server{}) //nolint:staticcheck // it also takes an HTTP/1.1 Upgrade, which http.Server does not
 	}
-	tlsCfg, err := buildServerTLS(cfg, mtls)
-	if err != nil {
-		return fmt.Errorf("gateway: build tls: %w", err)
-	}
-	srv := &http.Server{
-		Handler:           dispatch,
-		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: readHeaderTimeout,
-	}
-	return srv.ServeTLS(listener, "", "")
+	return srv.Serve(listener)
 }
 
 // composeMiddleware folds the slice into a single http.Handler with

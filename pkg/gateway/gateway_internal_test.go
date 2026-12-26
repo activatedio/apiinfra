@@ -3,6 +3,7 @@ package gateway
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -141,4 +142,35 @@ func TestBuildServerTLS_BadCAPath(t *testing.T) {
 	_, err := buildServerTLS(cfg, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read tlsCaPath")
+}
+
+// A TLSConfig of the caller's own never weakens the mTLS mode silently.
+func TestOptions_verifiesClients(t *testing.T) {
+	with := func(auth tls.ClientAuthType) *Options {
+		return &Options{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: auth}}
+	}
+	for name, tc := range map[string]struct {
+		options *Options
+		mode    MTLSMode
+		cfg     ServerConfig
+		want    bool
+		panics  bool
+	}{
+		"no TLSConfig":                       {options: &Options{}, cfg: ServerConfig{MTLS: true}, want: true},
+		"none asked":                         {options: with(tls.NoClientCert)},
+		"asked and verified":                 {options: with(tls.RequireAndVerifyClientCert), cfg: ServerConfig{MTLS: true}, want: true},
+		"verified without being asked":       {options: with(tls.RequireAndVerifyClientCert), want: true},
+		"always, and verified":               {options: with(tls.RequireAndVerifyClientCert), mode: MTLSAlways, want: true},
+		"disabled, whatever the config says": {options: with(tls.NoClientCert), mode: MTLSDisabled, cfg: ServerConfig{MTLS: true}},
+		"asked and not verified":             {options: with(tls.RequireAnyClientCert), cfg: ServerConfig{MTLS: true}, panics: true},
+		"always, and not verified":           {options: with(tls.NoClientCert), mode: MTLSAlways, panics: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.panics {
+				assert.Panics(t, func() { tc.options.verifiesClients(tc.mode, &tc.cfg) })
+				return
+			}
+			assert.Equal(t, tc.want, tc.options.verifiesClients(tc.mode, &tc.cfg))
+		})
+	}
 }
